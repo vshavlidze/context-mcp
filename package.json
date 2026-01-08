@@ -1,0 +1,58 @@
+{
+  "name": "context-mcp",
+  "version": "1.0.0",
+  "description": "Intelligent Context Manager with hierarchical semantic compression for AI coding assistants",
+  "main": "dist/index.js",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "cli": "tsx src/cli/index.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "prepublishOnly": "npm run build && npm test"
+  },
+  "bin": {
+    "context-mcp": "./dist/index.js",
+    "ctx": "./dist/cli/index.js"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "context-management",
+    "ai",
+    "llm",
+    "semantic-compression",
+    "coding-assistant"
+  ],
+  "author": "aaronbyte",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aaronbyte/context-mcp"
+  },
+  "homepage": "https://github.com/aaronbyte/context-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/aaronbyte/context-mcp/issues"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.0.0",
+    "better-sqlite3": "^11.10.0",
+    "zod": "^3.23.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.0",
+    "@types/node": "^20.0.0",
+    "@vitest/coverage-v8": "^2.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.0.0",
+    "vitest": "^2.0.0"
+  }
+}

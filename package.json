@@ -29,15 +29,15 @@
     "semantic-compression",
     "coding-assistant"
   ],
-  "author": "aaronbyte",
+  "author": "vshavlidze",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/aaronbyte/context-mcp"
+    "url": "https://github.com/vshavlidze/context-mcp"
   },
-  "homepage": "https://github.com/aaronbyte/context-mcp#readme",
+  "homepage": "https://github.com/vshavlidze/context-mcp#readme",
   "bugs": {
-    "url": "https://github.com/aaronbyte/context-mcp/issues"
+    "url": "https://github.com/vshavlidze/context-mcp/issues"
   },
   "engines": {
     "node": ">=18.0.0"

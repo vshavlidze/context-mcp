@@ -45,7 +45,7 @@ Context-MCP provides a **3-level memory system** that intelligently manages what
 
 ```bash
 # Clone the repository
-git clone https://github.com/aaronbyte/context-mcp.git
+git clone https://github.com/vshavlidze/context-mcp.git
 cd context-mcp
 
 # Install dependencies
@@ -236,17 +236,9 @@ Contributions are welcome! Please:
 1. Fork the repository
 2. Create a feature branch
 3. Add tests for new functionality
-4. Ensure all 306 tests pass
+4. Ensure all tests pass
 5. Submit a pull request
 
 ## License
 
 MIT License - see [LICENSE](LICENSE) for details.
-
----
-
-<div align="center">
-
-**[Report Bug](https://github.com/aaronbyte/context-mcp/issues)** • **[Request Feature](https://github.com/aaronbyte/context-mcp/issues)**
-
-</div>

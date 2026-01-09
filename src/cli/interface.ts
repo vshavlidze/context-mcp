@@ -55,7 +55,6 @@ const chars = {
 };
 
 export class TerminalUI {
-  private rl: readline.Interface | null = null;
   private languageSelected: boolean = false;
 
   constructor() {}
@@ -325,15 +324,19 @@ export class TerminalUI {
   // ============ Interactive Input with Back/Cancel ============
 
   private async promptRaw(question: string): Promise<string> {
-    if (!this.rl) {
-      this.rl = readline.createInterface({
+    return new Promise((resolve) => {
+      // Write question first
+      process.stdout.write(question);
+
+      // Create readline without output to prevent double echo
+      const rl = readline.createInterface({
         input: process.stdin,
         output: process.stdout,
+        terminal: false,
       });
-    }
 
-    return new Promise((resolve) => {
-      this.rl!.question(question, (answer) => {
+      rl.once('line', (answer) => {
+        rl.close();
         resolve(answer);
       });
     });
@@ -424,10 +427,7 @@ export class TerminalUI {
   }
 
   close(): void {
-    if (this.rl) {
-      this.rl.close();
-      this.rl = null;
-    }
+    // No-op: readline interfaces are now created and closed per-prompt
   }
 
   // ============ Utility ============

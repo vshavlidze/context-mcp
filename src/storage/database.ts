@@ -1,14 +1,11 @@
 /**
  * SQLite-based persistent storage for context
- * Optimized for fast retrieval and semantic search
- *
- * OPTIMIZATIONS:
- * - LRU caching for frequent queries
- * - Batch operations for bulk inserts
- * - Smart cache invalidation
+ * Using sql.js (pure JavaScript SQLite)
  */
 
-import Database from 'better-sqlite3';
+import initSqlJs, { Database as SqlJsDatabase } from 'sql.js';
+import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs';
+import { dirname } from 'path';
 import { ContextEntry, ContextLevel, Priority, ContextCategory, ContextQuery, ContextResult, ContextStats, CoreSnapshot } from '../core/types.js';
 import { generateId } from '../utils/helpers.js';
 import { ContextCache } from '../core/cache.js';
@@ -20,38 +17,55 @@ export interface BatchInsertResult {
   errors: string[];
 }
 
+let SQL: Awaited<ReturnType<typeof initSqlJs>> | null = null;
+
+async function getSql() {
+  if (!SQL) {
+    SQL = await initSqlJs();
+  }
+  return SQL;
+}
+
 export class ContextDatabase {
-  private db: Database.Database;
+  private db: SqlJsDatabase | null = null;
+  private dbPath: string;
   private cache: ContextCache;
   private cacheEnabled: boolean = true;
+  private initialized: boolean = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(dbPath: string, enableCache: boolean = true) {
-    this.db = new Database(dbPath);
+    this.dbPath = dbPath;
     this.cache = new ContextCache();
     this.cacheEnabled = enableCache;
-    this.initialize();
+    this.initPromise = this.initialize();
   }
 
-  /**
-   * Enable or disable caching
-   */
-  setCacheEnabled(enabled: boolean): void {
-    this.cacheEnabled = enabled;
-    if (!enabled) {
-      this.cache.invalidateAll();
+  async ensureInitialized(): Promise<void> {
+    if (this.initPromise) {
+      await this.initPromise;
     }
   }
 
-  /**
-   * Get cache statistics
-   */
-  getCacheStats() {
-    return this.cache.getStats();
-  }
+  private async initialize(): Promise<void> {
+    const SQL = await getSql();
 
-  private initialize(): void {
-    // Main context entries table
-    this.db.exec(`
+    // Ensure directory exists
+    const dir = dirname(this.dbPath);
+    if (!existsSync(dir)) {
+      mkdirSync(dir, { recursive: true });
+    }
+
+    // Load existing database or create new one
+    if (existsSync(this.dbPath)) {
+      const buffer = readFileSync(this.dbPath);
+      this.db = new SQL.Database(buffer);
+    } else {
+      this.db = new SQL.Database();
+    }
+
+    // Create tables
+    this.db.run(`
       CREATE TABLE IF NOT EXISTS context_entries (
         id TEXT PRIMARY KEY,
         level INTEGER NOT NULL,
@@ -67,65 +81,63 @@ export class ContextDatabase {
         relevance_score REAL DEFAULT 0.5,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
-      );
+      )
+    `);
 
-      CREATE INDEX IF NOT EXISTS idx_level ON context_entries(level);
-      CREATE INDEX IF NOT EXISTS idx_category ON context_entries(category);
-      CREATE INDEX IF NOT EXISTS idx_priority ON context_entries(priority);
-      CREATE INDEX IF NOT EXISTS idx_relevance ON context_entries(relevance_score DESC);
+    this.db.run(`CREATE INDEX IF NOT EXISTS idx_level ON context_entries(level)`);
+    this.db.run(`CREATE INDEX IF NOT EXISTS idx_category ON context_entries(category)`);
+    this.db.run(`CREATE INDEX IF NOT EXISTS idx_priority ON context_entries(priority)`);
+    this.db.run(`CREATE INDEX IF NOT EXISTS idx_relevance ON context_entries(relevance_score DESC)`);
 
-      -- Full-text search
-      CREATE VIRTUAL TABLE IF NOT EXISTS context_fts USING fts5(
-        id,
-        title,
-        summary,
-        content,
-        tags,
-        content='context_entries',
-        content_rowid='rowid'
-      );
-
-      -- Triggers to keep FTS in sync
-      CREATE TRIGGER IF NOT EXISTS context_ai AFTER INSERT ON context_entries BEGIN
-        INSERT INTO context_fts(id, title, summary, content, tags)
-        VALUES (new.id, new.title, new.summary, new.content, new.tags);
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS context_ad AFTER DELETE ON context_entries BEGIN
-        INSERT INTO context_fts(context_fts, id, title, summary, content, tags)
-        VALUES ('delete', old.id, old.title, old.summary, old.content, old.tags);
-      END;
-
-      CREATE TRIGGER IF NOT EXISTS context_au AFTER UPDATE ON context_entries BEGIN
-        INSERT INTO context_fts(context_fts, id, title, summary, content, tags)
-        VALUES ('delete', old.id, old.title, old.summary, old.content, old.tags);
-        INSERT INTO context_fts(id, title, summary, content, tags)
-        VALUES (new.id, new.title, new.summary, new.content, new.tags);
-      END;
-
-      -- Core snapshot cache
+    // Core snapshot cache
+    this.db.run(`
       CREATE TABLE IF NOT EXISTS core_snapshots (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         version INTEGER NOT NULL,
         generated_at INTEGER NOT NULL,
         token_count INTEGER NOT NULL,
         snapshot_data TEXT NOT NULL
-      );
+      )
+    `);
 
-      -- Access log for relevance scoring
+    // Access log for relevance scoring
+    this.db.run(`
       CREATE TABLE IF NOT EXISTS access_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         entry_id TEXT NOT NULL,
         accessed_at INTEGER NOT NULL,
-        query_context TEXT,
-        FOREIGN KEY (entry_id) REFERENCES context_entries(id)
-      );
+        query_context TEXT
+      )
     `);
+
+    this.save();
+    this.initialized = true;
+  }
+
+  private save(): void {
+    if (this.db) {
+      const data = this.db.export();
+      const buffer = Buffer.from(data);
+      writeFileSync(this.dbPath, buffer);
+    }
+  }
+
+  setCacheEnabled(enabled: boolean): void {
+    this.cacheEnabled = enabled;
+    if (!enabled) {
+      this.cache.invalidateAll();
+    }
+  }
+
+  getCacheStats() {
+    return this.cache.getStats();
   }
 
   // ============ CRUD Operations ============
 
   addEntry(entry: Omit<ContextEntry, 'id' | 'accessCount' | 'lastAccessed' | 'relevanceScore' | 'createdAt' | 'updatedAt'>): ContextEntry {
+    if (!this.db) throw new Error('Database not initialized');
+
     const now = Date.now();
     const id = generateId();
 
@@ -139,14 +151,12 @@ export class ContextDatabase {
       updatedAt: now
     };
 
-    const stmt = this.db.prepare(`
+    this.db.run(`
       INSERT INTO context_entries (
         id, level, priority, title, summary, content, tags, category,
         related_ids, access_count, last_accessed, relevance_score, created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    stmt.run(
+    `, [
       fullEntry.id,
       fullEntry.level,
       fullEntry.priority,
@@ -161,19 +171,17 @@ export class ContextDatabase {
       fullEntry.relevanceScore,
       fullEntry.createdAt,
       fullEntry.updatedAt
-    );
+    ]);
 
-    // Invalidate relevant caches
+    this.save();
     this.invalidateCachesOnWrite();
 
     return fullEntry;
   }
 
-  /**
-   * Batch insert multiple entries efficiently
-   * Uses transactions for atomicity and better performance
-   */
   addEntries(entries: Array<Omit<ContextEntry, 'id' | 'accessCount' | 'lastAccessed' | 'relevanceScore' | 'createdAt' | 'updatedAt'>>): BatchInsertResult {
+    if (!this.db) throw new Error('Database not initialized');
+
     const result: BatchInsertResult = {
       inserted: 0,
       failed: 0,
@@ -185,58 +193,52 @@ export class ContextDatabase {
       return result;
     }
 
-    const stmt = this.db.prepare(`
-      INSERT INTO context_entries (
-        id, level, priority, title, summary, content, tags, category,
-        related_ids, access_count, last_accessed, relevance_score, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
+    const now = Date.now();
 
-    const insertMany = this.db.transaction((items: typeof entries) => {
-      const now = Date.now();
+    for (const entry of entries) {
+      try {
+        const id = generateId();
+        const fullEntry: ContextEntry = {
+          ...entry,
+          id,
+          accessCount: 0,
+          lastAccessed: now,
+          relevanceScore: this.calculateInitialRelevance(entry.priority, entry.level),
+          createdAt: now,
+          updatedAt: now
+        };
 
-      for (const entry of items) {
-        try {
-          const id = generateId();
-          const fullEntry: ContextEntry = {
-            ...entry,
-            id,
-            accessCount: 0,
-            lastAccessed: now,
-            relevanceScore: this.calculateInitialRelevance(entry.priority, entry.level),
-            createdAt: now,
-            updatedAt: now
-          };
+        this.db.run(`
+          INSERT INTO context_entries (
+            id, level, priority, title, summary, content, tags, category,
+            related_ids, access_count, last_accessed, relevance_score, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `, [
+          fullEntry.id,
+          fullEntry.level,
+          fullEntry.priority,
+          fullEntry.title,
+          fullEntry.summary,
+          fullEntry.content,
+          JSON.stringify(fullEntry.tags),
+          fullEntry.category,
+          JSON.stringify(fullEntry.relatedIds),
+          fullEntry.accessCount,
+          fullEntry.lastAccessed,
+          fullEntry.relevanceScore,
+          fullEntry.createdAt,
+          fullEntry.updatedAt
+        ]);
 
-          stmt.run(
-            fullEntry.id,
-            fullEntry.level,
-            fullEntry.priority,
-            fullEntry.title,
-            fullEntry.summary,
-            fullEntry.content,
-            JSON.stringify(fullEntry.tags),
-            fullEntry.category,
-            JSON.stringify(fullEntry.relatedIds),
-            fullEntry.accessCount,
-            fullEntry.lastAccessed,
-            fullEntry.relevanceScore,
-            fullEntry.createdAt,
-            fullEntry.updatedAt
-          );
-
-          result.ids.push(id);
-          result.inserted++;
-        } catch (error) {
-          result.failed++;
-          result.errors.push(error instanceof Error ? error.message : String(error));
-        }
+        result.ids.push(id);
+        result.inserted++;
+      } catch (error) {
+        result.failed++;
+        result.errors.push(error instanceof Error ? error.message : String(error));
       }
-    });
+    }
 
-    insertMany(entries);
-
-    // Invalidate caches after batch insert
+    this.save();
     this.invalidateCachesOnWrite();
 
     return result;
@@ -252,15 +254,13 @@ export class ContextDatabase {
       updatedAt: Date.now()
     };
 
-    const stmt = this.db.prepare(`
+    this.db!.run(`
       UPDATE context_entries SET
         level = ?, priority = ?, title = ?, summary = ?, content = ?,
         tags = ?, category = ?, related_ids = ?, relevance_score = ?,
         last_accessed = ?, updated_at = ?
       WHERE id = ?
-    `);
-
-    stmt.run(
+    `, [
       updated.level,
       updated.priority,
       updated.title,
@@ -273,120 +273,131 @@ export class ContextDatabase {
       updated.lastAccessed,
       updated.updatedAt,
       id
-    );
+    ]);
 
-    // Invalidate caches
+    this.save();
     this.invalidateCachesOnWrite();
 
     return updated;
   }
 
-  /**
-   * Batch update multiple entries efficiently
-   */
   updateEntries(updates: Array<{ id: string; updates: Partial<Omit<ContextEntry, 'id' | 'createdAt'>> }>): { updated: number; failed: number } {
     const result = { updated: 0, failed: 0 };
 
-    const stmt = this.db.prepare(`
-      UPDATE context_entries SET
-        level = ?, priority = ?, title = ?, summary = ?, content = ?,
-        tags = ?, category = ?, related_ids = ?, relevance_score = ?,
-        last_accessed = ?, updated_at = ?
-      WHERE id = ?
-    `);
-
-    const updateMany = this.db.transaction((items: typeof updates) => {
-      for (const { id, updates: entryUpdates } of items) {
-        const existing = this.getEntry(id);
-        if (!existing) {
-          result.failed++;
-          continue;
-        }
-
-        const updated: ContextEntry = {
-          ...existing,
-          ...entryUpdates,
-          updatedAt: Date.now()
-        };
-
-        stmt.run(
-          updated.level,
-          updated.priority,
-          updated.title,
-          updated.summary,
-          updated.content,
-          JSON.stringify(updated.tags),
-          updated.category,
-          JSON.stringify(updated.relatedIds),
-          updated.relevanceScore,
-          updated.lastAccessed,
-          updated.updatedAt,
-          id
-        );
-
-        result.updated++;
+    for (const { id, updates: entryUpdates } of updates) {
+      const existing = this.getEntry(id);
+      if (!existing) {
+        result.failed++;
+        continue;
       }
-    });
 
-    updateMany(updates);
+      const updated: ContextEntry = {
+        ...existing,
+        ...entryUpdates,
+        updatedAt: Date.now()
+      };
+
+      this.db!.run(`
+        UPDATE context_entries SET
+          level = ?, priority = ?, title = ?, summary = ?, content = ?,
+          tags = ?, category = ?, related_ids = ?, relevance_score = ?,
+          last_accessed = ?, updated_at = ?
+        WHERE id = ?
+      `, [
+        updated.level,
+        updated.priority,
+        updated.title,
+        updated.summary,
+        updated.content,
+        JSON.stringify(updated.tags),
+        updated.category,
+        JSON.stringify(updated.relatedIds),
+        updated.relevanceScore,
+        updated.lastAccessed,
+        updated.updatedAt,
+        id
+      ]);
+
+      result.updated++;
+    }
+
+    this.save();
     this.invalidateCachesOnWrite();
 
     return result;
   }
 
   getEntry(id: string): ContextEntry | null {
+    if (!this.db) return null;
+
     const stmt = this.db.prepare('SELECT * FROM context_entries WHERE id = ?');
-    const row = stmt.get(id) as any;
-    return row ? this.rowToEntry(row) : null;
+    stmt.bind([id]);
+
+    if (stmt.step()) {
+      const row = stmt.getAsObject();
+      stmt.free();
+      return this.rowToEntry(row);
+    }
+
+    stmt.free();
+    return null;
   }
 
-  /**
-   * Batch get multiple entries by IDs
-   */
   getEntries(ids: string[]): ContextEntry[] {
-    if (ids.length === 0) return [];
+    if (ids.length === 0 || !this.db) return [];
 
     const placeholders = ids.map(() => '?').join(',');
+    const results: ContextEntry[] = [];
+
     const stmt = this.db.prepare(`SELECT * FROM context_entries WHERE id IN (${placeholders})`);
-    const rows = stmt.all(...ids) as any[];
-    return rows.map(row => this.rowToEntry(row));
+    stmt.bind(ids);
+
+    while (stmt.step()) {
+      results.push(this.rowToEntry(stmt.getAsObject()));
+    }
+
+    stmt.free();
+    return results;
   }
 
   deleteEntry(id: string): boolean {
-    const stmt = this.db.prepare('DELETE FROM context_entries WHERE id = ?');
-    const result = stmt.run(id);
+    if (!this.db) return false;
 
-    if (result.changes > 0) {
+    this.db.run('DELETE FROM context_entries WHERE id = ?', [id]);
+    const changes = this.db.getRowsModified();
+
+    if (changes > 0) {
+      this.save();
       this.invalidateCachesOnWrite();
     }
 
-    return result.changes > 0;
+    return changes > 0;
   }
 
-  /**
-   * Batch delete multiple entries
-   */
   deleteEntries(ids: string[]): { deleted: number } {
-    if (ids.length === 0) return { deleted: 0 };
+    if (ids.length === 0 || !this.db) return { deleted: 0 };
 
     const placeholders = ids.map(() => '?').join(',');
-    const stmt = this.db.prepare(`DELETE FROM context_entries WHERE id IN (${placeholders})`);
-    const result = stmt.run(...ids);
+    this.db.run(`DELETE FROM context_entries WHERE id IN (${placeholders})`, ids);
+    const changes = this.db.getRowsModified();
 
-    if (result.changes > 0) {
+    if (changes > 0) {
+      this.save();
       this.invalidateCachesOnWrite();
     }
 
-    return { deleted: result.changes };
+    return { deleted: changes };
   }
 
   // ============ Smart Queries ============
 
   query(query: ContextQuery): ContextResult {
-    // Generate cache key from query parameters
+    if (!this.db) {
+      return { entries: [], totalCount: 0, tokenEstimate: 0 };
+    }
+
     const cacheKey = this.generateQueryCacheKey(query);
 
-    // Check cache if enabled
     if (this.cacheEnabled) {
       const cached = this.cache.getCachedQuery(cacheKey);
       if (cached) {
@@ -397,25 +408,21 @@ export class ContextDatabase {
     let sql = 'SELECT * FROM context_entries WHERE 1=1';
     const params: any[] = [];
 
-    // Filter by levels
     if (query.levels?.length) {
       sql += ` AND level IN (${query.levels.map(() => '?').join(',')})`;
       params.push(...query.levels);
     }
 
-    // Filter by categories
     if (query.categories?.length) {
       sql += ` AND category IN (${query.categories.map(() => '?').join(',')})`;
       params.push(...query.categories);
     }
 
-    // Filter by minimum priority
     if (query.minPriority !== undefined) {
       sql += ' AND priority <= ?';
       params.push(query.minPriority);
     }
 
-    // Filter by tags
     if (query.tags?.length) {
       for (const tag of query.tags) {
         sql += ' AND tags LIKE ?';
@@ -423,10 +430,8 @@ export class ContextDatabase {
       }
     }
 
-    // Order by relevance
     sql += ' ORDER BY relevance_score DESC, priority ASC';
 
-    // Pagination
     if (query.limit) {
       sql += ' LIMIT ?';
       params.push(query.limit);
@@ -436,11 +441,16 @@ export class ContextDatabase {
       params.push(query.offset);
     }
 
+    const entries: ContextEntry[] = [];
     const stmt = this.db.prepare(sql);
-    const rows = stmt.all(...params) as any[];
-    const entries = rows.map(row => this.rowToEntry(row));
+    stmt.bind(params);
 
-    // Get total count - create separate params without limit/offset
+    while (stmt.step()) {
+      entries.push(this.rowToEntry(stmt.getAsObject()));
+    }
+    stmt.free();
+
+    // Get total count
     const countParams = [...params];
     let paramsToRemove = 0;
     if (query.offset) paramsToRemove++;
@@ -454,15 +464,21 @@ export class ContextDatabase {
       .replace(/OFFSET.*$/s, '');
 
     const countStmt = this.db.prepare(countSql);
-    const countResult = countStmt.get(...countParamsClean) as any;
+    countStmt.bind(countParamsClean);
+
+    let totalCount = entries.length;
+    if (countStmt.step()) {
+      const row = countStmt.getAsObject();
+      totalCount = (row.count as number) || entries.length;
+    }
+    countStmt.free();
 
     const result: ContextResult = {
       entries,
-      totalCount: countResult?.count || entries.length,
+      totalCount,
       tokenEstimate: this.estimateTokens(entries)
     };
 
-    // Cache the result
     if (this.cacheEnabled) {
       this.cache.setCachedQuery(cacheKey, result);
     }
@@ -470,9 +486,11 @@ export class ContextDatabase {
     return result;
   }
 
-  // Full-text search with caching
   search(searchText: string, limit = 20): ContextResult {
-    // Check cache first
+    if (!this.db) {
+      return { entries: [], totalCount: 0, tokenEstimate: 0 };
+    }
+
     if (this.cacheEnabled) {
       const cached = this.cache.getCachedSearch(searchText);
       if (cached) {
@@ -480,60 +498,30 @@ export class ContextDatabase {
       }
     }
 
-    // Sanitize search text for FTS5 - escape special characters
-    const sanitized = this.sanitizeFtsQuery(searchText);
+    // Simple LIKE search (FTS5 not available in sql.js by default)
+    const pattern = `%${searchText}%`;
+    const entries: ContextEntry[] = [];
 
-    if (!sanitized) {
-      return {
-        entries: [],
-        totalCount: 0,
-        tokenEstimate: 0,
-        relevanceExplanation: 'Empty search query'
-      };
+    const stmt = this.db.prepare(`
+      SELECT * FROM context_entries
+      WHERE title LIKE ? OR content LIKE ? OR summary LIKE ? OR tags LIKE ?
+      ORDER BY relevance_score DESC
+      LIMIT ?
+    `);
+    stmt.bind([pattern, pattern, pattern, pattern, limit]);
+
+    while (stmt.step()) {
+      entries.push(this.rowToEntry(stmt.getAsObject()));
     }
+    stmt.free();
 
-    let result: ContextResult;
+    const result: ContextResult = {
+      entries,
+      totalCount: entries.length,
+      tokenEstimate: this.estimateTokens(entries),
+      relevanceExplanation: `Found ${entries.length} entries matching "${searchText}"`
+    };
 
-    try {
-      const stmt = this.db.prepare(`
-        SELECT e.* FROM context_entries e
-        JOIN context_fts fts ON e.id = fts.id
-        WHERE context_fts MATCH ?
-        ORDER BY rank, e.relevance_score DESC
-        LIMIT ?
-      `);
-
-      const rows = stmt.all(sanitized, limit) as any[];
-      const entries = rows.map(row => this.rowToEntry(row));
-
-      result = {
-        entries,
-        totalCount: entries.length,
-        tokenEstimate: this.estimateTokens(entries),
-        relevanceExplanation: `Found ${entries.length} entries matching "${searchText}"`
-      };
-    } catch (error) {
-      // If FTS query fails, fall back to LIKE search
-      const likeStmt = this.db.prepare(`
-        SELECT * FROM context_entries
-        WHERE title LIKE ? OR content LIKE ? OR summary LIKE ?
-        ORDER BY relevance_score DESC
-        LIMIT ?
-      `);
-
-      const pattern = `%${searchText}%`;
-      const rows = likeStmt.all(pattern, pattern, pattern, limit) as any[];
-      const entries = rows.map(row => this.rowToEntry(row));
-
-      result = {
-        entries,
-        totalCount: entries.length,
-        tokenEstimate: this.estimateTokens(entries),
-        relevanceExplanation: `Found ${entries.length} entries matching "${searchText}" (fallback)`
-      };
-    }
-
-    // Cache the search result
     if (this.cacheEnabled) {
       this.cache.setCachedSearch(searchText, result);
     }
@@ -541,90 +529,90 @@ export class ContextDatabase {
     return result;
   }
 
-  // Sanitize search query for FTS5
-  private sanitizeFtsQuery(query: string): string {
-    if (!query || typeof query !== 'string') return '';
-
-    // Remove FTS5 special characters that could cause syntax errors
-    // Keep alphanumeric, spaces, and basic punctuation
-    let sanitized = query
-      .replace(/['"]/g, '') // Remove quotes
-      .replace(/[(){}[\]]/g, '') // Remove brackets
-      .replace(/[*^$]/g, '') // Remove wildcards
-      .replace(/[-+]/g, ' ') // Convert operators to spaces
-      .replace(/:/g, ' ') // Remove colons
-      .replace(/\s+/g, ' ') // Normalize whitespace
-      .trim();
-
-    // If query has multiple words, wrap each in quotes for phrase matching
-    const words = sanitized.split(' ').filter(w => w.length > 0);
-    if (words.length === 0) return '';
-
-    // For single words, just return the word
-    // For multiple words, use OR to match any
-    return words.length === 1 ? words[0] : words.map(w => `"${w}"`).join(' OR ');
-  }
-
-  // Get related entries
   getRelated(entryId: string, limit = 10): ContextEntry[] {
     const entry = this.getEntry(entryId);
-    if (!entry) return [];
+    if (!entry || !this.db) return [];
 
-    // Get directly related
     const directRelated = entry.relatedIds
       .map(id => this.getEntry(id))
       .filter((e): e is ContextEntry => e !== null);
 
-    // Get entries with same tags
-    const tagQuery = entry.tags.map(tag => `tags LIKE '%"${tag}"%'`).join(' OR ');
-    const stmt = this.db.prepare(`
-      SELECT * FROM context_entries
-      WHERE id != ? AND (${tagQuery || '1=0'})
-      ORDER BY relevance_score DESC
-      LIMIT ?
-    `);
+    const tagConditions = entry.tags.map(() => `tags LIKE ?`).join(' OR ');
+    const tagParams = entry.tags.map(tag => `%"${tag}"%`);
 
-    const tagRelated = (stmt.all(entryId, limit) as any[]).map(row => this.rowToEntry(row));
+    if (tagConditions) {
+      const stmt = this.db.prepare(`
+        SELECT * FROM context_entries
+        WHERE id != ? AND (${tagConditions})
+        ORDER BY relevance_score DESC
+        LIMIT ?
+      `);
+      stmt.bind([entryId, ...tagParams, limit]);
 
-    // Merge and dedupe
-    const seen = new Set<string>();
-    const result: ContextEntry[] = [];
-
-    for (const e of [...directRelated, ...tagRelated]) {
-      if (!seen.has(e.id)) {
-        seen.add(e.id);
-        result.push(e);
+      const tagRelated: ContextEntry[] = [];
+      while (stmt.step()) {
+        tagRelated.push(this.rowToEntry(stmt.getAsObject()));
       }
-      if (result.length >= limit) break;
+      stmt.free();
+
+      const seen = new Set<string>();
+      const result: ContextEntry[] = [];
+
+      for (const e of [...directRelated, ...tagRelated]) {
+        if (!seen.has(e.id)) {
+          seen.add(e.id);
+          result.push(e);
+        }
+        if (result.length >= limit) break;
+      }
+
+      return result;
     }
 
-    return result;
+    return directRelated.slice(0, limit);
   }
 
   // ============ Core Snapshot ============
 
   getCoreContext(): CoreSnapshot {
-    // Check for cached snapshot
-    const cached = this.db.prepare(`
-      SELECT * FROM core_snapshots ORDER BY version DESC LIMIT 1
-    `).get() as any;
-
-    if (cached && Date.now() - cached.generated_at < 300000) { // 5 min cache
-      return JSON.parse(cached.snapshot_data);
+    if (!this.db) {
+      return {
+        version: Date.now(),
+        generatedAt: Date.now(),
+        tokenCount: 0,
+        architecture: '',
+        patterns: '',
+        dependencies: '',
+        currentFocus: 'Database not initialized',
+        keyDecisions: [],
+        moduleGraph: []
+      };
     }
 
-    // Generate new snapshot
+    const stmt = this.db.prepare(`
+      SELECT * FROM core_snapshots ORDER BY version DESC LIMIT 1
+    `);
+
+    if (stmt.step()) {
+      const cached = stmt.getAsObject();
+      stmt.free();
+
+      if (Date.now() - (cached.generated_at as number) < 300000) {
+        return JSON.parse(cached.snapshot_data as string);
+      }
+    } else {
+      stmt.free();
+    }
+
     return this.generateCoreSnapshot();
   }
 
   generateCoreSnapshot(): CoreSnapshot {
-    // Get CORE level entries
     const coreEntries = this.query({
       levels: [ContextLevel.CORE],
       minPriority: Priority.HIGH
     }).entries;
 
-    // Group by category
     const byCategory = new Map<ContextCategory, ContextEntry[]>();
     for (const entry of coreEntries) {
       const existing = byCategory.get(entry.category) || [];
@@ -632,29 +620,27 @@ export class ContextDatabase {
       byCategory.set(entry.category, existing);
     }
 
-    // Compress into snapshot
     const snapshot: CoreSnapshot = {
       version: Date.now(),
       generatedAt: Date.now(),
       tokenCount: 0,
-
       architecture: this.compressEntries(byCategory.get('architecture') || []),
       patterns: this.compressEntries(byCategory.get('pattern') || []),
       dependencies: this.compressEntries(byCategory.get('dependency') || []),
       currentFocus: this.getCurrentFocus(),
-
       keyDecisions: this.extractKeyDecisions(byCategory.get('decision') || []),
       moduleGraph: this.buildModuleGraph()
     };
 
     snapshot.tokenCount = this.estimateTokensForSnapshot(snapshot);
 
-    // Cache it
-    const stmt = this.db.prepare(`
-      INSERT INTO core_snapshots (version, generated_at, token_count, snapshot_data)
-      VALUES (?, ?, ?, ?)
-    `);
-    stmt.run(snapshot.version, snapshot.generatedAt, snapshot.tokenCount, JSON.stringify(snapshot));
+    if (this.db) {
+      this.db.run(`
+        INSERT INTO core_snapshots (version, generated_at, token_count, snapshot_data)
+        VALUES (?, ?, ?, ?)
+      `, [snapshot.version, snapshot.generatedAt, snapshot.tokenCount, JSON.stringify(snapshot)]);
+      this.save();
+    }
 
     return snapshot;
   }
@@ -662,37 +648,65 @@ export class ContextDatabase {
   // ============ Access Tracking ============
 
   recordAccess(entryId: string, queryContext?: string): void {
-    // Update entry
-    this.db.prepare(`
+    if (!this.db) return;
+
+    this.db.run(`
       UPDATE context_entries
       SET access_count = access_count + 1,
           last_accessed = ?,
           relevance_score = MIN(1.0, relevance_score + 0.01)
       WHERE id = ?
-    `).run(Date.now(), entryId);
+    `, [Date.now(), entryId]);
 
-    // Log access
-    this.db.prepare(`
+    this.db.run(`
       INSERT INTO access_log (entry_id, accessed_at, query_context)
       VALUES (?, ?, ?)
-    `).run(entryId, Date.now(), queryContext || null);
+    `, [entryId, Date.now(), queryContext || null]);
+
+    this.save();
   }
 
-  // Decay relevance scores over time
   decayRelevance(): void {
+    if (!this.db) return;
+
     const oneWeekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
 
-    this.db.prepare(`
+    this.db.run(`
       UPDATE context_entries
       SET relevance_score = MAX(0.1, relevance_score * 0.95)
       WHERE last_accessed < ?
-    `).run(oneWeekAgo);
+    `, [oneWeekAgo]);
+
+    this.save();
   }
 
   // ============ Statistics ============
 
   getStats(): ContextStats {
-    const entries = this.db.prepare('SELECT * FROM context_entries').all() as any[];
+    if (!this.db) {
+      return {
+        totalEntries: 0,
+        entriesByLevel: {
+          [ContextLevel.CORE]: 0,
+          [ContextLevel.ACTIVE]: 0,
+          [ContextLevel.ARCHIVE]: 0
+        },
+        entriesByCategory: {} as Record<ContextCategory, number>,
+        totalTokens: 0,
+        coreTokens: 0,
+        compressionRatio: 0,
+        mostAccessedTags: [],
+        averageRelevanceScore: 0
+      };
+    }
+
+    const entries: any[] = [];
+    const stmt = this.db.prepare('SELECT * FROM context_entries');
+
+    while (stmt.step()) {
+      entries.push(stmt.getAsObject());
+    }
+    stmt.free();
 
     const entriesByLevel: Record<ContextLevel, number> = {
       [ContextLevel.CORE]: 0,
@@ -709,20 +723,19 @@ export class ContextDatabase {
       entriesByLevel[row.level as ContextLevel]++;
       entriesByCategory[row.category] = (entriesByCategory[row.category] || 0) + 1;
 
-      const tokens = this.estimateTokensForText(row.content);
+      const tokens = this.estimateTokensForText(row.content as string);
       totalTokens += tokens;
       if (row.level === ContextLevel.CORE) {
-        coreTokens += this.estimateTokensForText(row.summary);
+        coreTokens += this.estimateTokensForText(row.summary as string);
       }
-      totalRelevance += row.relevance_score;
+      totalRelevance += row.relevance_score as number;
     }
 
-    // Get most accessed tags
     const tagCounts = new Map<string, number>();
     for (const row of entries) {
-      const tags = JSON.parse(row.tags) as string[];
+      const tags = JSON.parse(row.tags as string) as string[];
       for (const tag of tags) {
-        tagCounts.set(tag, (tagCounts.get(tag) || 0) + row.access_count);
+        tagCounts.set(tag, (tagCounts.get(tag) || 0) + (row.access_count as number));
       }
     }
 
@@ -765,7 +778,7 @@ export class ContextDatabase {
   }
 
   private calculateInitialRelevance(priority: Priority, level: ContextLevel): number {
-    const priorityScore = (5 - priority) / 4; // CRITICAL=1, LOW=0.25
+    const priorityScore = (5 - priority) / 4;
     const levelScore = level === ContextLevel.CORE ? 1 : level === ContextLevel.ACTIVE ? 0.7 : 0.4;
     return (priorityScore + levelScore) / 2;
   }
@@ -776,7 +789,6 @@ export class ContextDatabase {
   }
 
   private estimateTokensForText(text: string): number {
-    // Rough estimate: ~4 chars per token for English, ~2 for code
     return Math.ceil(text.length / 3.5);
   }
 
@@ -791,14 +803,23 @@ export class ContextDatabase {
   }
 
   private getCurrentFocus(): string {
-    const recent = this.db.prepare(`
+    if (!this.db) return 'No recent activity';
+
+    const stmt = this.db.prepare(`
       SELECT DISTINCT e.category, e.tags
       FROM access_log al
       JOIN context_entries e ON al.entry_id = e.id
       WHERE al.accessed_at > ?
       ORDER BY al.accessed_at DESC
       LIMIT 5
-    `).all(Date.now() - 3600000) as any[]; // Last hour
+    `);
+    stmt.bind([Date.now() - 3600000]);
+
+    const recent: any[] = [];
+    while (stmt.step()) {
+      recent.push(stmt.getAsObject());
+    }
+    stmt.free();
 
     if (recent.length === 0) return 'No recent activity';
 
@@ -815,7 +836,6 @@ export class ContextDatabase {
   }
 
   private buildModuleGraph(): { from: string; to: string; type: 'depends' | 'extends' | 'uses' | 'implements' }[] {
-    // Extract from related entries
     const deps = this.query({ categories: ['dependency'], limit: 20 }).entries;
 
     return deps.flatMap(e => {
@@ -829,14 +849,15 @@ export class ContextDatabase {
 
   close(): void {
     this.cache.stop();
-    this.db.close();
+    if (this.db) {
+      this.save();
+      this.db.close();
+      this.db = null;
+    }
   }
 
   // ============ Cache Helpers ============
 
-  /**
-   * Generate a cache key from query parameters
-   */
   private generateQueryCacheKey(query: ContextQuery): string {
     const parts: string[] = [];
 
@@ -862,32 +883,27 @@ export class ContextDatabase {
     return parts.join('|') || 'all';
   }
 
-  /**
-   * Invalidate all caches when data changes
-   */
   private invalidateCachesOnWrite(): void {
     if (this.cacheEnabled) {
       this.cache.invalidateAll();
     }
   }
 
-  /**
-   * Smart auto-archiving of old, low-relevance entries
-   */
   autoArchive(config: {
-    maxAge?: number;        // Max age in ms before auto-archive (default: 30 days)
-    minRelevance?: number;  // Min relevance to keep in ACTIVE (default: 0.3)
-    maxArchiveCount?: number; // Max entries to archive per run (default: 50)
+    maxAge?: number;
+    minRelevance?: number;
+    maxArchiveCount?: number;
   } = {}): { archived: number; entries: string[] } {
+    if (!this.db) return { archived: 0, entries: [] };
+
     const {
-      maxAge = 30 * 24 * 60 * 60 * 1000, // 30 days
+      maxAge = 30 * 24 * 60 * 60 * 1000,
       minRelevance = 0.3,
       maxArchiveCount = 50
     } = config;
 
     const cutoffTime = Date.now() - maxAge;
 
-    // Find candidates for archiving
     const stmt = this.db.prepare(`
       SELECT id FROM context_entries
       WHERE level = ?
@@ -896,48 +912,41 @@ export class ContextDatabase {
       ORDER BY relevance_score ASC, last_accessed ASC
       LIMIT ?
     `);
+    stmt.bind([ContextLevel.ACTIVE, cutoffTime, minRelevance, maxArchiveCount]);
 
-    const candidates = stmt.all(
-      ContextLevel.ACTIVE,
-      cutoffTime,
-      minRelevance,
-      maxArchiveCount
-    ) as Array<{ id: string }>;
+    const candidates: string[] = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject();
+      candidates.push(row.id as string);
+    }
+    stmt.free();
 
     if (candidates.length === 0) {
       return { archived: 0, entries: [] };
     }
 
-    const ids = candidates.map(c => c.id);
+    const now = Date.now();
+    for (const id of candidates) {
+      this.db.run(`
+        UPDATE context_entries
+        SET level = ?, updated_at = ?
+        WHERE id = ?
+      `, [ContextLevel.ARCHIVE, now, id]);
+    }
 
-    // Archive them
-    const updateStmt = this.db.prepare(`
-      UPDATE context_entries
-      SET level = ?, updated_at = ?
-      WHERE id = ?
-    `);
-
-    const archiveMany = this.db.transaction((entryIds: string[]) => {
-      const now = Date.now();
-      for (const id of entryIds) {
-        updateStmt.run(ContextLevel.ARCHIVE, now, id);
-      }
-    });
-
-    archiveMany(ids);
+    this.save();
     this.invalidateCachesOnWrite();
 
-    return { archived: ids.length, entries: ids };
+    return { archived: candidates.length, entries: candidates };
   }
 
-  /**
-   * Promote entries from ARCHIVE to ACTIVE based on recent access
-   */
   autoPromote(config: {
-    minAccessCount?: number;  // Min accesses to promote (default: 3)
-    recentWindow?: number;    // Time window in ms (default: 7 days)
-    maxPromoteCount?: number; // Max entries to promote (default: 20)
+    minAccessCount?: number;
+    recentWindow?: number;
+    maxPromoteCount?: number;
   } = {}): { promoted: number; entries: string[] } {
+    if (!this.db) return { promoted: 0, entries: [] };
+
     const {
       minAccessCount = 3,
       recentWindow = 7 * 24 * 60 * 60 * 1000,
@@ -946,7 +955,6 @@ export class ContextDatabase {
 
     const cutoffTime = Date.now() - recentWindow;
 
-    // Find frequently accessed archived entries
     const stmt = this.db.prepare(`
       SELECT ce.id, COUNT(*) as recent_access
       FROM context_entries ce
@@ -958,65 +966,63 @@ export class ContextDatabase {
       ORDER BY recent_access DESC
       LIMIT ?
     `);
+    stmt.bind([ContextLevel.ARCHIVE, cutoffTime, minAccessCount, maxPromoteCount]);
 
-    const candidates = stmt.all(
-      ContextLevel.ARCHIVE,
-      cutoffTime,
-      minAccessCount,
-      maxPromoteCount
-    ) as Array<{ id: string; recent_access: number }>;
+    const candidates: string[] = [];
+    while (stmt.step()) {
+      const row = stmt.getAsObject();
+      candidates.push(row.id as string);
+    }
+    stmt.free();
 
     if (candidates.length === 0) {
       return { promoted: 0, entries: [] };
     }
 
-    const ids = candidates.map(c => c.id);
+    const now = Date.now();
+    for (const id of candidates) {
+      this.db.run(`
+        UPDATE context_entries
+        SET level = ?, relevance_score = MIN(1.0, relevance_score + 0.1), updated_at = ?
+        WHERE id = ?
+      `, [ContextLevel.ACTIVE, now, id]);
+    }
 
-    // Promote them
-    const updateStmt = this.db.prepare(`
-      UPDATE context_entries
-      SET level = ?, relevance_score = MIN(1.0, relevance_score + 0.1), updated_at = ?
-      WHERE id = ?
-    `);
-
-    const promoteMany = this.db.transaction((entryIds: string[]) => {
-      const now = Date.now();
-      for (const id of entryIds) {
-        updateStmt.run(ContextLevel.ACTIVE, now, id);
-      }
-    });
-
-    promoteMany(ids);
+    this.save();
     this.invalidateCachesOnWrite();
 
-    return { promoted: ids.length, entries: ids };
+    return { promoted: candidates.length, entries: candidates };
   }
 
-  /**
-   * Get context diff since a given timestamp
-   * Useful for incremental updates
-   */
   getChangesSince(timestamp: number): {
     added: ContextEntry[];
     updated: ContextEntry[];
     deleted: string[];
   } {
-    // Get added entries
-    const added = this.db.prepare(`
+    if (!this.db) {
+      return { added: [], updated: [], deleted: [] };
+    }
+
+    const added: ContextEntry[] = [];
+    const addedStmt = this.db.prepare(`
       SELECT * FROM context_entries WHERE created_at > ?
-    `).all(timestamp) as any[];
+    `);
+    addedStmt.bind([timestamp]);
+    while (addedStmt.step()) {
+      added.push(this.rowToEntry(addedStmt.getAsObject()));
+    }
+    addedStmt.free();
 
-    // Get updated entries (updated after timestamp, but created before)
-    const updated = this.db.prepare(`
+    const updated: ContextEntry[] = [];
+    const updatedStmt = this.db.prepare(`
       SELECT * FROM context_entries WHERE updated_at > ? AND created_at <= ?
-    `).all(timestamp, timestamp) as any[];
+    `);
+    updatedStmt.bind([timestamp, timestamp]);
+    while (updatedStmt.step()) {
+      updated.push(this.rowToEntry(updatedStmt.getAsObject()));
+    }
+    updatedStmt.free();
 
-    // We can't track deleted entries without a separate log
-    // For now, return empty array
-    return {
-      added: added.map(row => this.rowToEntry(row)),
-      updated: updated.map(row => this.rowToEntry(row)),
-      deleted: []
-    };
+    return { added, updated, deleted: [] };
   }
 }
